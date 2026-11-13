@@ -1,0 +1,38 @@
+# ===== Keil MDK 编译产物 =====
+Objects/
+Listings/
+Objects_06_old/
+Listings_06_old/
+DebugConfig/
+*.axf
+*.elf
+*.hex
+*.bin
+*.map
+*.o
+*.d
+*.crf
+*.lnp
+*.dep
+*.lst
+*.sct
+*.htm
+*.bak
+*.__i
+*.i
+*.ini
+
+# ===== Keil 个人窗口布局（含本机绝对路径，不应共享）=====
+*.uvguix.*
+Project.uvguix.Admin
+
+# ===== 本地备份、旧版产物与商家随车资料 =====
+修改前备份/
+商家原版固件/
+*.pdf
+
+# ===== 编辑器 / 操作系统 =====
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

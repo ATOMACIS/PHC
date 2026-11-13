@@ -1,0 +1,16 @@
+# 源码保持 UTF-8 无 BOM + CRLF：仓库内统一 LF，检出到 Windows 时转回 CRLF
+* text=auto
+
+*.c      text eol=crlf
+*.h      text eol=crlf
+*.s      text eol=crlf
+*.bat    text eol=crlf
+*.uvprojx text eol=crlf
+*.uvoptx  text eol=crlf
+*.md     text eol=lf
+*.yml    text eol=lf
+
+*.png binary
+*.jpg binary
+*.pdf binary
+*.hex -text
