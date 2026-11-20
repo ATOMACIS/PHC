@@ -26,6 +26,11 @@
 #define TASK_FORWARD_TIME		5000	//前进阶段时长，单位ms（TIM1为1ms节拍）
 #define TASK_LED_BLINK_TIME		1000	//任务状态LED翻转周期，单位ms（亮1秒/灭1秒）
 
+/*任务状态前进方向：+1 = 原方向，-1 = 反向
+  临时规避：左编码器/左电机故障导致左轮只能单向转动，而原任务方向恰好需要左轮反转。
+  硬件修好后把 -1 改回 +1 即可，其它代码一律不用动*/
+#define TASK_DIR_SIGN			(-1)
+
 uint8_t RunFlag;
 
 uint8_t RunFlagUpdate;
@@ -258,9 +263,10 @@ void RunState_Set(uint8_t NewState)
 		TaskTimeMs = 0;
 		LedBlinkMs = 0;
 		TaskSpeed = SpeedLevel;			//锁定进入瞬间的速度档
-		SpeedPID.Target = TaskSpeed;	//正数目标=前进（与蓝牙摇杆LV推满等效）
+		if (TaskSpeed < 3) {TaskSpeed = 3;}	//低档位也给足起步力矩，避免目标过小只挪十几厘米
+		SpeedPID.Target = TASK_DIR_SIGN * (float)TaskSpeed;	//方向由TASK_DIR_SIGN决定，幅值仍为当前速度档
 		TurnPID.Target = 0;			//任务期间保持直行
-		SpeedPID.IOut = 0;			//清掉蓝牙摇杆等残留的积分，保证任务从干净状态起步
+		SpeedPID.IOut = TASK_DIR_SIGN * 0.8f;	//预置一点积分，等价于已推了一小会儿，避免从0慢慢爬
 		TurnPID.IOut = 0;
 		RunFlag = RUN_TASK;
 		LED_ON();						//从亮开始，1秒后由TIM1翻转为灭
@@ -630,8 +636,11 @@ void TIM1_UP_IRQHandler(void)
 			SpeedRight = Encoder_Get(2) / 408.0 / (SPEED_T / 1000.0);
 			
 			/*获取均速和差速*/
-			AveSpeed = (SpeedLeft + SpeedRight) / 2.0;
-			DifSpeed = SpeedLeft - SpeedRight;
+			/*左编码器读数恒0（硬件故障），若仍取平均会使速度反馈减半、车一直溜；
+			  若仍算差速会得到 DifSpeed=-SpeedRight 的假信号，驱动转向环让车自己转圈。
+			  故：均速直接用右轮，差速强制为0（转向闭环退化为开环，摇杆转向仍有效）。*/
+			AveSpeed = SpeedRight;
+			DifSpeed = 0;
 		}
 		
 		/*PID控制：平衡状态(1)与任务状态(2)都执行，只有待机(0)停电机*/

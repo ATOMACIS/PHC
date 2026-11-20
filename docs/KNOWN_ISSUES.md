@@ -1,9 +1,11 @@
 # 已知问题：平衡态转圈与任务态无法直线行驶
 
-- **状态**：Open（未修复，本版本为调试基线）
+- **状态**：**Fixed in v0.2.0**（2026-11-20）；`v0.1.0` 为保留该问题的调试基线
 - **影响版本**：`v0.1.0`（2026-11-13）
 - **严重程度**：中 — 平衡功能可用，任务状态的目标动作无法正确完成
-- **现场参数**：`zero=-98, dead=13, dif=1, sout=4, ski=2, slope=5`
+- **现场参数**：`v0.1.0` 为 `zero=-98, dead=13, dif=1, sout=4, ski=2, slope=5`；`v0.2.0` 为 `zero=-98, dead=8, dif=1, sout=2, ski=2, slope=5`
+
+> **根因更正（2026-11-20）**：下文「排查与初步结论」写于 v0.1.0 时期，当时推测根因是 `dif=1` 削弱转向环 + 死区映射不连续 + 缺航向环。**实测证明这是错误的**。真正的根因是**左编码器读数恒 0（左轮硬件故障）**：旧代码 `AveSpeed=(SpeedLeft+SpeedRight)/2` 因左轮为 0 而使速度反馈减半、车持续前溜；`DifSpeed=SpeedLeft-SpeedRight=-SpeedRight` 产生一个并非真实差速的大假信号，驱动转向环让车绕左轮打转。v0.2.0 已通过 `AveSpeed=SpeedRight`、`DifSpeed=0` 修复。下面保留原分析作为调试过程记录，但**不要再按它去调 `dif`/死区**。
 
 ## 现象
 
@@ -120,6 +122,37 @@ PWMR = +1.0 → 截断 1 → Motor_DeadMap(1)  = 13   → 右轮 13%
 | `Hardware/Encoder.c` | TIM3 / TIM4 编码器极性配置 |
 | `Hardware/Motor.c` | 左右轮方向引脚的镜像接法 |
 | `Hardware/PWM.c` | TIM2 两路 PWM 输出，硬件上完全对称 |
+
+## 修复（v0.2.0 已实施）
+
+在 `User/main.c` 的 `TIM1_UP_IRQHandler()` 速度采样段，把：
+
+```c
+AveSpeed = (SpeedLeft + SpeedRight) / 2.0;
+DifSpeed = SpeedLeft - SpeedRight;
+```
+
+改为：
+
+```c
+AveSpeed = SpeedRight;   // 左编码器故障读数恒0，用右轮代表车速，不再 /2
+DifSpeed = 0;            // 假差速信号，屏蔽转向环（摇杆转向仍为开环有效）
+```
+
+**验证结果**：平衡态不再自行转圈、不再持续往一边偏移，原地小幅前后摇摆且在可接受范围；任务态不再转弯，可完成前进 5 秒后原地保持的完整动作。
+
+**代价**：左编码器故障期间，转向环退化为开环，且没有基于 `GZ` 的航向环，车头朝向不受闭环保证。
+
+## 硬件修复后的还原方法
+
+左编码器 / 左电机硬件修好后，把上面两行改回：
+
+```c
+AveSpeed = (SpeedLeft + SpeedRight) / 2.0;
+DifSpeed = SpeedLeft - SpeedRight;
+```
+
+同时把 `User/main.c` 顶部的任务方向宏 `#define TASK_DIR_SIGN (-1)` 改回 `+1`（它是为规避左轮无法反转而临时设的反向）。除此之外不需要动其他代码，重新编译烧录即可恢复两轮闭环转向。
 
 ## 备注
 
