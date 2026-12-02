@@ -5,10 +5,12 @@
 *.h      text eol=crlf
 *.s      text eol=crlf
 *.bat    text eol=crlf
+*.cmd    text eol=crlf
 *.uvprojx text eol=crlf
 *.uvoptx  text eol=crlf
 *.md     text eol=lf
 *.yml    text eol=lf
+*.json   text eol=lf
 
 *.png binary
 *.jpg binary

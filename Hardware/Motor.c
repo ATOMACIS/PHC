@@ -1,5 +1,7 @@
 #include "stm32f10x.h"                  // Device header
 #include "PWM.h"
+#include "Motor.h"
+#include "MotorOutput.h"
 
 void Motor_Init(void)
 {
@@ -16,19 +18,26 @@ void Motor_Init(void)
 
 void Motor_SetPWM(uint8_t n, int16_t Duty)
 {
+	Motor_SetPWMFloat(n, (float)Duty);
+}
+
+void Motor_SetPWMFloat(uint8_t n, float Duty)
+{
+	Duty = MotorOutput_Sanitize(Duty);
+	/* 保留商家原来的镜像方向接法，改变的是分辨率，不是物理方向。 */
 	if (n == 1)
 	{
 		if (Duty >= 0)
 		{
 			GPIO_ResetBits(GPIOB, GPIO_Pin_13);
 			GPIO_SetBits(GPIOB, GPIO_Pin_12);
-			PWM_SetCompare1(Duty);
+			PWM_SetDutyPercent(1U, Duty);
 		}
 		else
 		{
 			GPIO_SetBits(GPIOB, GPIO_Pin_13);
 			GPIO_ResetBits(GPIOB, GPIO_Pin_12);
-			PWM_SetCompare1(-Duty);
+			PWM_SetDutyPercent(1U, -Duty);
 		}
 	}
 	else if (n == 2)
@@ -37,13 +46,13 @@ void Motor_SetPWM(uint8_t n, int16_t Duty)
 		{
 			GPIO_SetBits(GPIOB, GPIO_Pin_15);
 			GPIO_ResetBits(GPIOB, GPIO_Pin_14);
-			PWM_SetCompare2(Duty);
+			PWM_SetDutyPercent(2U, Duty);
 		}
 		else
 		{
 			GPIO_ResetBits(GPIOB, GPIO_Pin_15);
 			GPIO_SetBits(GPIOB, GPIO_Pin_14);
-			PWM_SetCompare2(-Duty);
+			PWM_SetDutyPercent(2U, -Duty);
 		}
 	}
 	

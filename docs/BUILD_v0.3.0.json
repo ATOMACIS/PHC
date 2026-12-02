@@ -1,0 +1,52 @@
+{
+  "version": "0.3.0",
+  "firmware_marker": "TaskR5-8s",
+  "date": "2026-12-02",
+  "base_commit": "7278e806fdcc51915cfd3ecccd3052d0ac45f12f",
+  "compiler": "Keil MDK 5.24 / ARMCC 5.06 update 5 build 528",
+  "build": {
+    "errors": 0,
+    "warnings": 0,
+    "code_bytes": 34426,
+    "ro_data_bytes": 5326,
+    "rw_data_bytes": 384,
+    "zi_data_bytes": 4064
+  },
+  "hex": {
+    "sha256": "a0bd35e5bfc099f9aa9ff649beec99aaeb0eec51bd50c56aac0c1906d812feee",
+    "data_bytes": 39836,
+    "first": "0x08000000",
+    "last": "0x08009B9B",
+    "parameter_pages_excluded": [
+      "0x0800F800",
+      "0x0800FC00"
+    ],
+    "identical_to_prepublication_8s_hex": true
+  },
+  "host_tests": {
+    "suites": 3,
+    "result": "PASS",
+    "actual_main_pid_isr_calls": 26610,
+    "physical_plant_simulated": false
+  },
+  "physical_evidence": {
+    "source": "user report",
+    "basic_balance_and_task_forward": "usable / basic control stage reached",
+    "remaining": [
+      "actual balance oscillation",
+      "forward path deviation",
+      "intermittent right-wheel acceleration and spin around left wheel",
+      "slight forward lean needs measurement"
+    ],
+    "quantified_distance_heading_and_stop_error": false
+  },
+  "source_sha256_utf8_lf": {
+    "Hardware/Motor.c": "fbfa99892837b98eca39aeed514734df729b9a582be7c012e4ffc958f631e3b9",
+    "Hardware/Motor.h": "f28c70d41c9464fadb74dd67b8e20cd3fac3f83575f7efa7fe740b096ef9fbe6",
+    "Hardware/PWM.c": "6576dc54437d2d13471ca53eb53f82cf96b30c6876e0253115b81f1be1c3475f",
+    "Hardware/PWM.h": "90e3bfb1fd7708f35ae3eb18fc139db96fe9c8a689662f0d87a16a2061eface5",
+    "Hardware/MotorOutput.h": "6dd86b2ef14a82263dff966920151755db56c36a31ea1197cd9e469f2c8568a0",
+    "User/main.c": "4f29d62698f89d4805d8cf6f5253abe086792ccf81de0da5eebb592f0309f475",
+    "User/TaskControl.h": "e60a7b143f3acc3fd9b30a9f4f773c87dc4f8aa21e29af499d5af1bea89df14e"
+  }
+}

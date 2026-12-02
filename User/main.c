@@ -4,10 +4,12 @@
 #include "LED.h"
 #include "Key.h"
 #include "Motor.h"
+#include "MotorOutput.h"
 #include "Encoder.h"
 #include "MPU6050.h"
 #include "Timer.h"
 #include "PID.h"
+#include "TaskControl.h"
 #include "BlueSerial.h"
 #include "Serial.h"
 #include "NRF24L01.h"
@@ -22,22 +24,25 @@
 #define RUN_BALANCE			1
 #define RUN_TASK				2
 
-/*K1松手单击按 0→1→2→0 循环切换；任务状态内部再分「前进」与「就地保持」两个阶段*/
-#define TASK_FORWARD_TIME		5000	//前进阶段时长，单位ms（TIM1为1ms节拍）
+/*保留任务曲线：800ms起步、6600ms巡航、600ms减速，共8000ms。*/
+/*速度与时间常量见 TaskControl.h；不使用整数 SpeedLevel 作为任务速度。*/
 #define TASK_LED_BLINK_TIME		1000	//任务状态LED翻转周期，单位ms（亮1秒/灭1秒）
 
-/*任务状态前进方向：+1 = 原方向，-1 = 反向
-  临时规避：左编码器/左电机故障导致左轮只能单向转动，而原任务方向恰好需要左轮反转。
-  硬件修好后把 -1 改回 +1 即可，其它代码一律不用动*/
+/*任务轮速方向：此前沿车体期望前进方向手推，右编码器为负，故取-1。
+  这是全车速度目标符号，不是左轮驱动限制；两个电机均允许正负PWM。
+  修复左编码器后仍按实测确认方向，不能自动把-1改回+1。*/
 #define TASK_DIR_SIGN			(-1)
 
-uint8_t RunFlag;
+volatile uint8_t RunFlag;
 
-uint8_t RunFlagUpdate;
+volatile uint8_t RunFlagUpdate;
 
-uint8_t TaskPhase;				//任务状态阶段：0=前进中，1=就地保持平衡
-uint16_t TaskTimeMs;			//前进阶段已运行时间，单位ms
-uint16_t TaskSpeed;			//进入任务时锁定的前进速度目标（不被K2/K3影响）
+volatile uint8_t TaskPhase;	//0=起步/巡航，2=减速，3=等停稳，4=平滑交接，1=位置保持
+volatile uint16_t TaskTimeMs;	//任务曲线时间，饱和在TASK_TOTAL_MS（当前8000ms）
+float TaskSpeed;				//本次任务巡航速度，单位：输出轴转/秒
+uint8_t TaskSpeedFlags;		//任务速度PI限幅/积分门控状态
+TaskParking_t TaskParking;	//停车确认与新位置参考
+volatile uint16_t TaskTuningMs; //0~500ms：0=平衡参数，500=任务参数，每10ms更新
 uint16_t LedBlinkMs;			//任务状态LED翻转计时，单位ms
 
 int16_t AX, AY, AZ, GX, GY, GZ;
@@ -52,10 +57,12 @@ float AngleDelta;
 float Angle;
 
 float SpeedLeft, SpeedRight;
+int16_t EncoderRightDelta;	//右编码器本次50ms原始增量，和测速共享同一次读取
+uint32_t EncoderRightTotal;	//每次采样累计，模2^32避免有符号溢出；不是累加5Hz日志
 float AveSpeed, DifSpeed;
 
 float AvePWM, DifPWM;
-int16_t PWML, PWMR;
+float PWML, PWMR;			//映射后带符号百分比，保持浮点到写CCR前
 
 uint16_t SpeedLevel = 6; 
 
@@ -65,7 +72,7 @@ uint8_t DebugFlag;
 float Pitch;				//融合后的俯仰角，单位：度
 float PitchGyroBias;		//在线估计的陀螺仪残余零偏，单位：度/秒
 uint8_t PitchInitFlag;		//首帧初始化标志
-uint8_t PitchTxFlag;		//蓝牙发送标志，由TIM1每100ms置1
+volatile uint8_t PitchTxFlag;		//蓝牙发送标志，由TIM1每100ms置1
 
 /*===== 在线调参：蓝牙 [set,名称,整数] 修改、[get] 查询、[save] 掉电保存 =====*/
 /*调参存放在独立FLASH页，不与商家参数页0x0800FC00、固件映像冲突*/
@@ -74,12 +81,41 @@ uint8_t PitchTxFlag;		//蓝牙发送标志，由TIM1每100ms置1
 #define TUNE_DIAG_PERIOD		500		//诊断帧周期，单位ms
 
 int16_t  Tune_Zero10  = -115;	//控制零点，单位0.1°（默认-11.5°，来自实测P:稳态值）
-uint8_t  Tune_Dead    = 18;		//电机死区，单位%占空比
+uint8_t  Tune_Dead    = 18;		//连续补偿幅值，单位百分比点；沿用FLASH，不再是硬下限
 uint8_t  Tune_Dif     = 5;		//转向差动PWM上限（商家原±30）
 uint8_t  Tune_SOut    = 4;		//速度环输出上限=最大前倾角，单位°
 uint8_t  Tune_SKi100  = 2;		//速度环Ki×100（2即0.02）
 uint8_t  Tune_Slope10 = 5;		//AnglePID.Target斜率上限×10（5即0.5°/50ms）
-uint8_t  DiagTxFlag;			//诊断帧发送标志，由TIM1每500ms置1
+volatile uint8_t DiagTxFlag;	//快照就绪：任务5Hz，其他状态2Hz
+
+/*中断发布一致性快照，主循环短暂关中断复制；格式化和串口发送均在主循环。*/
+typedef struct {
+	uint16_t TimeMs;
+	uint8_t State, Phase, Flags;
+	int16_t Ref100, Right100, Target100, Ctrl100;
+	int16_t AngleI100, SpeedI100;
+	int16_t RawPWM100, RightDelta;
+	int16_t LeftTicks, RightTicks;	//带逻辑方向的PWM计数命令，满量程±3600
+	int16_t A10, P10, C10, Dif, LeftPWM, RightPWM, GYOff;
+	int32_t AccOff100;
+} DiagSnapshot_t;
+
+volatile DiagSnapshot_t DiagSnapshot;
+
+/* 保留第二轮Q帧的前14字段，追加左右带符号PWM计数。
+ * L/R旧字段四舍五入显示整数百分比，分数占空比必须看末尾ticks/36。
+ * 仅由主循环发送；正常参数范围内最坏98字节，含终止符不超过100字节。 */
+static void TaskDiag_Send(const DiagSnapshot_t *Frame)
+{
+	BlueSerial_Printf("Q:%u,%u,%u,%d,%d,%d,%d,%d,%d,%d,%d,%u,%d,%d,%d,%d\r\n",
+		(unsigned)Frame->TimeMs, (unsigned)Frame->State, (unsigned)Frame->Phase,
+		(int)Frame->Ref100, (int)Frame->Right100, (int)Frame->Target100,
+		(int)Frame->Ctrl100, (int)Frame->AngleI100, (int)Frame->SpeedI100,
+		(int)Frame->LeftPWM, (int)Frame->RightPWM, (unsigned)Frame->Flags,
+		(int)Frame->RawPWM100, (int)Frame->RightDelta,
+		(int)Frame->LeftTicks, (int)Frame->RightTicks);
+}
+
 
 #define ANGLE_T				10
 #define SPEED_T				50
@@ -119,17 +155,56 @@ PID_t TurnPID = {
 /*============================================================================
  * 在线调参：独立FLASH页存取 + 参数同步到PID结构体
  *===========================================================================*/
+/* 只修改速度环有效参数，不更改Tune_*或FLASH；积分输出保持原值。 */
+static void SpeedControl_ApplyTuning(void)
+{
+    TaskControl_ApplySpeedTuning(&SpeedPID, TaskTuningMs,
+                               Tune_SKi100 / 100.0f, (float)Tune_SOut);
+}
+
+static float SpeedControl_Compensation(void)
+{
+    return TaskControl_TuningValue((float)Tune_Dead, TASK_COMP_PERCENT, TaskTuningMs);
+}
+
+/* 第五轮：倾角斜率也随同一进度切换，任务1°/50ms，平衡仍取原slope。
+ * 仅限制倾角目标，不在PWM上额外加延迟，也不越过角度环强推电机。 */
+static float SpeedControl_AngleStep(void)
+{
+    return TaskControl_TuningValue(Tune_Slope10 / 10.0f, TASK_ANGLE_STEP_DEG, TaskTuningMs);
+}
+
 void Tune_Apply(void)
 {
-	SpeedPID.Ki = Tune_SKi100 / 100.0f;
-	/*PID_Update 用 OutMax/OutMin 同时限幅 Out 和 IOut，直接设成最大前倾角，
-	  速度环饱和时积分才不会一路累积到±10再慢慢退回（突然加速的主因之一）*/
-	SpeedPID.OutMax = Tune_SOut;
-	SpeedPID.OutMin = -(float)Tune_SOut;
-	TurnPID.Ki = 0.1f;			//商家原Ki=1，是差动积分饱和的根源
-	TurnPID.OutMax = Tune_Dif;	//同时限制转向环IOut，防止DifPWM顶到±30
-	TurnPID.OutMin = -(float)Tune_Dif;
-	AnglePID.OutOffset = 0;		//已有电机死区映射，去掉这个3%的双重补偿
+    uint32_t Primask = __get_PRIMASK();
+    __disable_irq();
+    /* 在线改的是平衡参数；任务中重新应用也要保留当前过渡进度，不能跳回平衡配置。 */
+    SpeedControl_ApplyTuning();
+    TurnPID.Ki = 0.1f;
+    TurnPID.OutMax = Tune_Dif;
+    TurnPID.OutMin = -(float)Tune_Dif;
+    AnglePID.OutOffset = 0;  //外部连续补偿只执行一次，不再叠加商家OutOffset=3
+    __set_PRIMASK(Primask);
+}
+
+/* [get]在原T帧后追加R5有效参数快照，便于区分保存值和任务实际值。
+ * b=进度ms，k=Ki*10000，s=倾角上限*100，d=补偿幅值*100，p=倾角步长*100。
+ * 只允许主循环调用，不增加周期Q16帧长度或ISR串口负担。 */
+static void TaskTuning_Report(void)
+{
+    uint16_t progress;
+    float ki, limit, compensation, step;
+    uint32_t Primask = __get_PRIMASK();
+    __disable_irq();
+    progress = TaskTuningMs;
+    ki = SpeedPID.Ki;
+    limit = SpeedPID.OutMax;
+    compensation = SpeedControl_Compensation();
+    step = SpeedControl_AngleStep();
+    __set_PRIMASK(Primask);
+    BlueSerial_Printf("R5:b%u k%u s%u d%u p%u\r\n", (unsigned)progress,
+        (unsigned)(ki * 10000.0f + 0.5f), (unsigned)(limit * 100.0f + 0.5f),
+        (unsigned)(compensation * 100.0f + 0.5f), (unsigned)(step * 100.0f + 0.5f));
 }
 
 void Tune_Load(void)
@@ -162,19 +237,6 @@ void Tune_Save(void)
 	MyFLASH_ProgramHalfWord(TUNE_FLASH_ADDR + 8,  Tune_SOut);
 	MyFLASH_ProgramHalfWord(TUNE_FLASH_ADDR + 10, Tune_SKi100);
 	MyFLASH_ProgramHalfWord(TUNE_FLASH_ADDR + 12, Tune_Slope10);
-}
-
-/*电机死区映射：0->0，±100->±100，中间线性抬到起转电压之上
-  例如Dead=18时，输入+9输出+25、输入+69输出+75，一侧不再被抵消进死区*/
-static int16_t Motor_DeadMap(int16_t In)
-{
-	int16_t A, Out;
-	if (In == 0) {return 0;}
-	A = (In > 0) ? In : -In;
-	if (A > 100) {A = 100;}
-	Out = (int16_t)(Tune_Dead + (100 - Tune_Dead) * A / 100);
-	if (Out > 100) {Out = 100;}
-	return (In > 0) ? Out : -Out;
 }
 
 /*============================================================================
@@ -233,12 +295,20 @@ void Pitch_Update(void)
  *===========================================================================*/
 void RunState_Set(uint8_t NewState)
 {
+	/*避免主循环切换一半时被控制中断打断；在ISR内调用也保留原PRIMASK。*/
+	uint32_t Primask = __get_PRIMASK();
+	__disable_irq();
 	if (NewState == RUN_IDLE)			//待机：电机停、目标清零、LED灭
 	{
 		RunFlag = RUN_IDLE;
-		TaskPhase = 0;
+		TaskPhase = TASK_PHASE_MOVE;
 		TaskTimeMs = 0;
+		TaskSpeedFlags = 0;
+		TaskControl_ParkingInit(&TaskParking, 0.0f);
+		TaskTuningMs = 0U;
+		SpeedControl_ApplyTuning();
 		LedBlinkMs = 0;
+		PWML = PWMR = AvePWM = DifPWM = 0.0f;
 		SpeedPID.Target = 0;
 		TurnPID.Target = 0;
 		Motor_SetPWM(1, 0);
@@ -251,26 +321,36 @@ void RunState_Set(uint8_t NewState)
 		PID_Init(&SpeedPID);
 		PID_Init(&TurnPID);
 		Angle = AngleAcc_Filter;
-		TaskPhase = 0;
+		TaskPhase = TASK_PHASE_MOVE;
 		TaskTimeMs = 0;
+		TaskSpeedFlags = 0;
+		TaskControl_ParkingInit(&TaskParking, 0.0f);
+		TaskTuningMs = 0U;
+		SpeedControl_ApplyTuning();
 		LedBlinkMs = 0;
 		RunFlag = RUN_BALANCE;
 		LED_ON();
 	}
 	else if (NewState == RUN_TASK)		//任务状态：由平衡平滑切入，不重置PID，避免车身顿挫
 	{
-		TaskPhase = 0;					//0=前进5秒，1=之后就地保持平衡
+		TaskPhase = TASK_PHASE_MOVE;
 		TaskTimeMs = 0;
+		TaskSpeedFlags = 0;
 		LedBlinkMs = 0;
-		TaskSpeed = SpeedLevel;			//锁定进入瞬间的速度档
-		if (TaskSpeed < 3) {TaskSpeed = 3;}	//低档位也给足起步力矩，避免目标过小只挪十几厘米
-		SpeedPID.Target = TASK_DIR_SIGN * (float)TaskSpeed;	//方向由TASK_DIR_SIGN决定，幅值仍为当前速度档
-		TurnPID.Target = 0;			//任务期间保持直行
-		SpeedPID.IOut = TASK_DIR_SIGN * 0.8f;	//预置一点积分，等价于已推了一小会儿，避免从0慢慢爬
+		/* 记录进入任务前已建立的平衡补偿，停车时按新位置平滑交接。 */
+		TaskControl_ParkingInit(&TaskParking, SpeedPID.IOut);
+		TaskTuningMs = 0U; //先沿用平衡配置，后续500ms逐渐进入任务配置
+		SpeedControl_ApplyTuning();
+		TaskSpeed = TASK_CRUISE_RPS;
+		SpeedPID.Target = 0.0f;	//从原地平衡切入，下一速度周期起按时间生成目标
+		TurnPID.Target = 0;
+		/*保留已建立的角度环/速度环积分，不再人为预置速度积分。*/
 		TurnPID.IOut = 0;
+		DifPWM = 0;
 		RunFlag = RUN_TASK;
 		LED_ON();						//从亮开始，1秒后由TIM1翻转为灭
 	}
+	__set_PRIMASK(Primask);
 }
 
 int main(void)
@@ -317,7 +397,7 @@ int main(void)
 		
 		/*按键：板上物理K1是运行状态的唯一开关（松手触发单击）*/
 		/*第一次：待机→平衡状态（LED常亮）*/
-		/*第二次：平衡状态→任务状态（前进5秒后就地保持平衡，LED每1秒交替亮灭）*/
+		/*第二次：平衡状态→任务状态（前进给定8秒后就地保持平衡，LED每1秒交替亮灭）*/
 		/*第三次：任务状态→待机（电机停、LED灭），之后再按重新从平衡状态开始*/
 		/*蓝牙和2.4G遥控均不再干预状态切换*/
 		if (Key_Check(KEY_1, KEY_SINGLE))
@@ -378,7 +458,7 @@ int main(void)
 			/*摇杆数据包，格式为：[joystick,LH,LV,RH,RV]*/
 			if (strcmp(BlueSerial_StringArray[0], "joystick") == 0)
 			{
-				/*任务状态由板子自动执行，屏蔽摇杆干预，保证5秒前进与之后的就地保持不被打断*/
+				/*任务状态由板子自动执行，屏蔽摇杆干预，保证8秒前进给定与之后的就地保持不被打断*/
 				/*平衡状态和待机状态下蓝牙控制照常保留*/
 				if (RunFlag != RUN_TASK)
 				{
@@ -457,6 +537,7 @@ int main(void)
 					Tune_Zero10, Tune_Dead, Tune_Dif, Tune_SOut,
 					Tune_SKi100, Tune_Slope10, GY_Offset,
 					(int)(AngleAcc_Offset * 100));
+				TaskTuning_Report();
 			}
 			/*掉电保存：Flash擦写会stall取指，只允许待机时执行*/
 			else if (strcmp(BlueSerial_StringArray[0], "save") == 0)
@@ -473,19 +554,29 @@ int main(void)
 			}
 		}
 
-		/*诊断帧：2Hz，A/P/C 单位都是 0.1°（与 zero 同单位）
-		  A=商家控制角Angle，P=独立俯仰角Pitch，C=零点平移后的控制误差
-		  小车能立住时读 A，直接把 zero 设成 A 即可，例如 A=-00115 -> [set,zero,-115]*/
+		/*任务Q16帧：保留第二轮14字段，末尾追加左右带符号PWM计数。
+		  非任务保留原D帧和定zero方法。所有串口发送仍在主循环中。*/
 		if (DiagTxFlag)
 		{
+			DiagSnapshot_t Frame;
+			uint32_t Primask = __get_PRIMASK();
+			__disable_irq();
+			Frame = DiagSnapshot;
 			DiagTxFlag = 0;
-			BlueSerial_Printf("D:A%+05d P%+05d C%+05d f%+04d L%+04d R%+04d go%+05d ao%+06d\r\n",
-				(int)(Angle * 10), (int)(Pitch * 10),
-				(int)((Angle - Tune_Zero10 / 10.0f) * 10),
-				(int)DifPWM, PWML, PWMR,
-				GY_Offset, (int)(AngleAcc_Offset * 100));
+			__set_PRIMASK(Primask);
+			if (Frame.State == RUN_TASK)
+			{
+				TaskDiag_Send(&Frame);
+			}
+			else
+			{
+				BlueSerial_Printf("D:A%+05d P%+05d C%+05d f%+04d L%+04d R%+04d go%+05d ao%+06d\r\n",
+					(int)Frame.A10, (int)Frame.P10, (int)Frame.C10,
+					(int)Frame.Dif, (int)Frame.LeftPWM, (int)Frame.RightPWM,
+					(int)Frame.GYOff, (int)Frame.AccOff100);
+			}
 		}
-		
+
 		/*俯仰角蓝牙输出：10Hz，固定11字节帧，例如 P:+012.34*/
 		/*纯文本不含方括号，不会干扰 [joystick] / [key] 遥控包的接收解析*/
 		/*整数化输出，不依赖浮点格式化，串口阻塞时间固定*/
@@ -502,16 +593,26 @@ int main(void)
 		/*NRF24L01_Init()仍保留，供K4调试模式中的NRF24L01硬件测试页使用*/
 		
 		/*OLED显示*/
-		OLED_Printf(0, 0, OLED_6X8, "Angle  Speed  Turn");
-		OLED_Printf(0, 10, OLED_6X8, "%+06.1f %+06.1f %+06.1f", AnglePID.Target, SpeedPID.Target, TurnPID.Target);
-		OLED_Printf(0, 18, OLED_6X8, "%+06.1f %+06.1f %+06.1f", Angle, AveSpeed, DifSpeed);
+		OLED_Printf(0, 0, OLED_6X8, (RunFlag == RUN_TASK)
+			? "TaskR5-8s Speed Turn" : "Angle  Speed  Turn");
+		OLED_Printf(0, 10, OLED_6X8, "%+06.1f %+06.2f %+06.1f", AnglePID.Target, SpeedPID.Target, TurnPID.Target);
+		OLED_Printf(0, 18, OLED_6X8, "%+06.1f %+06.2f %+06.1f", Angle, AveSpeed, DifSpeed);
 		OLED_Printf(0, 26, OLED_6X8, "%+06.1f %+06.1f %+06.1f", AnglePID.Out, SpeedPID.Out, TurnPID.Out);
 		
 		OLED_DrawLine(0, 36, 127, 36);
 		
-		OLED_Printf(0, 40, OLED_6X8, "PWML:%+05d PWMR:%+05d", PWML, PWMR);
-		OLED_Printf(0, 48, OLED_6X8, "SpdL:%+05.1f SpdR:%+05.1f", SpeedLeft, SpeedRight);
-		OLED_Printf(0, 56, OLED_6X8, "SpdLevel:%1d S:%d/%d", SpeedLevel, RunFlag, TaskPhase);
+		OLED_Printf(0, 40, OLED_6X8, "L:%+06.2f R:%+06.2f  ", PWML, PWMR);
+		OLED_Printf(0, 48, OLED_6X8, "SpdL:%+05.2f SpdR:%+05.2f", SpeedLeft, SpeedRight);
+		if (RunFlag == RUN_TASK)
+		{
+			OLED_Printf(0, 56, OLED_6X8, "T:%4ums S:%d/%d   ", (unsigned)TaskTimeMs,
+				(int)RunFlag, (int)TaskPhase);
+		}
+		else
+		{
+			OLED_Printf(0, 56, OLED_6X8, "SpdLevel:%1d S:%d/%d    ", SpeedLevel,
+				(int)RunFlag, (int)TaskPhase);
+		}
 		OLED_Update();
 	}
 }
@@ -535,22 +636,12 @@ void TIM1_UP_IRQHandler(void)
 		/*进入调试模式后，不执行后续PID程序，以免干扰调试*/
 		if (DebugFlag) {return;}
 		
-		/*任务状态节拍：1ms一次，前5秒前进，之后就地保持平衡*/
+		/*任务状态节拍：1ms一次，前8秒前进给定，之后就地保持平衡*/
 		/*LED在整个任务状态期间（含就地保持阶段）每1秒翻转一次，用于区别平衡状态的常亮*/
 		if (RunFlag == RUN_TASK)
 		{
-			if (TaskPhase == 0)			//前进阶段计时
-			{
-				TaskTimeMs ++;
-				if (TaskTimeMs >= TASK_FORWARD_TIME)
-				{
-					TaskPhase = 1;		//切到就地保持阶段
-					SpeedPID.Target = 0;	//速度环把车速压回0，车就地保持直立
-					SpeedPID.IOut = 0;	//清掉5秒前进累积的积分，否则会推着车继续走
-					TurnPID.Target = 0;
-					TurnPID.IOut = 0;
-				}
-			}
+			/*减速阶段仍计时；在TASK_TOTAL_MS（当前8000ms）饱和，停车后继续闭环平衡。*/
+			if (TaskTimeMs < TASK_TOTAL_MS) {TaskTimeMs ++;}
 
 			LedBlinkMs ++;
 			if (LedBlinkMs >= TASK_LED_BLINK_TIME)
@@ -568,14 +659,7 @@ void TIM1_UP_IRQHandler(void)
 			PitchTxFlag = 1;
 		}
 
-		/*诊断帧节拍：每500ms置一次标志，同样在主循环发送*/
-		DiagTxCount ++;
-		if (DiagTxCount >= TUNE_DIAG_PERIOD)
-		{
-			DiagTxCount = 0;
-			DiagTxFlag = 1;
-		}
-		
+
 		SensorCount0 ++;
 		if (SensorCount0 >= ANGLE_T)		//每隔ANGLE_T定义的时间执行一次
 		{
@@ -633,7 +717,9 @@ void TIM1_UP_IRQHandler(void)
 			
 			/*通过编码器获取电机旋转速度*/
 			SpeedLeft = Encoder_Get(1) / 408.0 / (SPEED_T / 1000.0);
-			SpeedRight = Encoder_Get(2) / 408.0 / (SPEED_T / 1000.0);
+			EncoderRightDelta = Encoder_Get(2);	//读后清零，只读取一次
+			EncoderRightTotal += (uint32_t)(int32_t)EncoderRightDelta;
+			SpeedRight = EncoderRightDelta / TASK_ENCODER_CPR / (SPEED_T / 1000.0);
 			
 			/*获取均速和差速*/
 			/*左编码器读数恒0（硬件故障），若仍取平均会使速度反馈减半、车一直溜；
@@ -651,6 +737,13 @@ void TIM1_UP_IRQHandler(void)
 			{
 				RunCount0 = 0;
 				
+				/* 第五轮加强参数交接：起步/巡航/减速/等停稳用任务配置；
+				 * 确认停稳后，伴随停车参考交接恢复原平衡配置。
+				 * 每10ms只走10ms进度，补偿、Ki和倾角权限均不直接跳变。 */
+				TaskTuningMs = TaskControl_TuningAdvance(TaskTuningMs,
+					(uint8_t)(RunFlag == RUN_TASK && !TaskParking.HoldActive), ANGLE_T);
+				SpeedControl_ApplyTuning();
+
 				/*角度环PID计算：控制零点平移，让「能立住的姿态」对应0°误差*/
 				AnglePID.Actual = Angle - Tune_Zero10 / 10.0f;
 
@@ -660,21 +753,15 @@ void TIM1_UP_IRQHandler(void)
 				PID_Update(&AnglePID);
 				AvePWM = -AnglePID.Out;		//角度环输出作用于平均PWM
 
-				/*平均PWM和差分PWM，合成左轮PWM和右轮PWM*/
-				PWML = AvePWM + DifPWM;
-				PWMR = AvePWM - DifPWM;
-
-				/*PWM限幅*/
-				if (PWML > 100) {PWML = 100;} else if (PWML < - 100) {PWML = -100;}
-				if (PWMR > 100) {PWMR = 100;} else if (PWMR < - 100) {PWMR = -100;}
-
-				/*电机死区映射：把小占空比抬到起转电压之上，避免一侧被抵消进死区*/
-				PWML = Motor_DeadMap(PWML);
-				PWMR = Motor_DeadMap(PWMR);
-
-				/*PWM输出至电机*/
-				Motor_SetPWM(1, PWML);
-				Motor_SetPWM(2, PWMR);
+				/* 百分比命令从混合到连续补偿一直保留浮点，不能先赋给int16_t。
+				 * 旧链路0.90%会截断成0；1.05%又突跳到约8%，易形成停住-冲一下。
+				 * 补偿曲线和四方向微调入口见MotorOutput.h。 */
+				/* 平衡态取Tune_Dead（现场8），任务逐渐降到3；不修改保存值。 */
+				float Compensation = SpeedControl_Compensation();
+				PWML = MotorOutput_Compensate(1U, AvePWM + DifPWM, Compensation);
+				PWMR = MotorOutput_Compensate(2U, AvePWM - DifPWM, Compensation);
+				Motor_SetPWMFloat(1U, PWML);
+				Motor_SetPWMFloat(2U, PWMR);
 			}
 			
 			RunCount1 ++;
@@ -682,18 +769,38 @@ void TIM1_UP_IRQHandler(void)
 			{
 				RunCount1 = 0;
 				
-				/*速度环PID计算*/
+				/*任务目标与速度环同周期更新；0~8s均由时间曲线持续给定。*/
+				if (RunFlag == RUN_TASK)
+				{
+					uint8_t Phase;
+					SpeedPID.Target = TaskControl_TargetRps(TaskTimeMs, TaskSpeed,
+						TASK_DIR_SIGN, &Phase);
+					TaskPhase = Phase;
+				}
 				SpeedPID.Actual = AveSpeed;
-				PID_Update(&SpeedPID);
+				if (RunFlag == RUN_TASK)
+				{
+					if (TaskTimeMs >= TASK_TOTAL_MS)
+					{
+						uint8_t Phase;
+						/* 零速连续300ms后锁定新位置，再用500ms交接积分。
+						 * 停车参考来自每50ms累计计数，不能用稀疏的蓝牙日志替代。 */
+						TaskSpeedFlags = TaskControl_ParkingUpdate(&SpeedPID, &TaskParking,
+							EncoderRightTotal, SPEED_T, &Phase);
+						TaskPhase = Phase;
+					}
+					else {TaskSpeedFlags = TaskControl_SpeedUpdate(&SpeedPID);}
+				}
+				else
+				{
+					PID_Update(&SpeedPID);	//原地平衡继续使用原PID算法
+					TaskSpeedFlags = 0;
+				}
 
-				/*限制最大前倾角并做斜率限制，抑制零点偏差导致的突然加速*/
-				float NewTarget = SpeedPID.Out;
-				if (NewTarget > Tune_SOut) {NewTarget = Tune_SOut;}
-				else if (NewTarget < -Tune_SOut) {NewTarget = -Tune_SOut;}
-				float MaxStep = Tune_Slope10 / 10.0f;
-				if (NewTarget - AnglePID.Target > MaxStep) {NewTarget = AnglePID.Target + MaxStep;}
-				else if (AnglePID.Target - NewTarget > MaxStep) {NewTarget = AnglePID.Target - MaxStep;}
-				AnglePID.Target = NewTarget;	//速度环输出作用于角度环输入
+				/* 有效倾角上限统一为任务±8°或平衡Tune_SOut；任务斜率也提高到1°/50ms。
+				 * 上限和斜率均经过500ms混合，不能用平衡参数再裁剪一次。 */
+				AnglePID.Target = TaskControl_AngleTarget(SpeedPID.Out, AnglePID.Target,
+					SpeedPID.OutMax, SpeedControl_AngleStep());
 
 				/*转向环PID计算：OutMax/OutMin已被Tune_Apply限到±Tune_Dif*/
 				TurnPID.Actual = DifSpeed;
@@ -703,8 +810,41 @@ void TIM1_UP_IRQHandler(void)
 		}
 		else
 		{
+			PWML = PWMR = 0.0f;			//日志也反映实际零输出命令
 			Motor_SetPWM(1, 0);				//RunFlag为0时，电机停止
 			Motor_SetPWM(2, 0);
 		}
+
+		/*在本次控制更新结束后发布快照；不在ISR内格式化/发送串口。*/
+		DiagTxCount ++;
+		if (DiagTxCount >= ((RunFlag == RUN_TASK) ? 200U : TUNE_DIAG_PERIOD))
+		{
+			DiagTxCount = 0;
+			DiagSnapshot.TimeMs = TaskTimeMs;
+			DiagSnapshot.State = RunFlag;
+			DiagSnapshot.Phase = TaskPhase;
+			DiagSnapshot.Flags = TaskSpeedFlags;
+			DiagSnapshot.Ref100 = (int16_t)(SpeedPID.Target * 100.0f);
+			/*诊断值限幅避免异常大计数导致缩放转换越界；不改变控制反馈。*/
+			DiagSnapshot.Right100 = (int16_t)TaskControl_Clamp(SpeedRight * 100.0f, -32767.0f, 32767.0f);
+			DiagSnapshot.Target100 = (int16_t)(AnglePID.Target * 100.0f);
+			DiagSnapshot.Ctrl100 = (int16_t)TaskControl_Clamp((Angle - Tune_Zero10 / 10.0f) * 100.0f, -32767.0f, 32767.0f);
+			DiagSnapshot.AngleI100 = (int16_t)(AnglePID.IOut * 100.0f);
+			DiagSnapshot.SpeedI100 = (int16_t)(SpeedPID.IOut * 100.0f);
+			DiagSnapshot.RawPWM100 = (int16_t)(AvePWM * 100.0f);
+			DiagSnapshot.RightDelta = EncoderRightDelta;
+			DiagSnapshot.A10 = (int16_t)(Angle * 10.0f);
+			DiagSnapshot.P10 = (int16_t)(Pitch * 10.0f);
+			DiagSnapshot.C10 = (int16_t)((Angle - Tune_Zero10 / 10.0f) * 10.0f);
+			DiagSnapshot.Dif = (int16_t)DifPWM;
+			DiagSnapshot.LeftPWM = MotorOutput_RoundPercent(PWML);
+			DiagSnapshot.RightPWM = MotorOutput_RoundPercent(PWMR);
+			DiagSnapshot.LeftTicks = MotorOutput_SignedTicks(PWML);
+			DiagSnapshot.RightTicks = MotorOutput_SignedTicks(PWMR);
+			DiagSnapshot.GYOff = GY_Offset;
+			DiagSnapshot.AccOff100 = (int32_t)(AngleAcc_Offset * 100.0f);
+			DiagTxFlag = 1;
+		}
+
 	}
 }
